@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<title>CloudEx Terminal</title>
+<style>
+  * { box-sizing: border-box; margin:0; padding:0; }
+  html, body { width:100%; height:100%; background:#000; overflow:hidden; }
+  #terminal {
+    width:100%; height:100%;
+    background:#050000; color:#ff3333;
+    font-family:'Consolas','Courier New',monospace;
+    font-size:15px; padding:14px 18px;
+    overflow-y:auto; line-height:1.5; cursor:text;
+  }
+  #terminal::-webkit-scrollbar{width:8px;}
+  #terminal::-webkit-scrollbar-thumb{background:#660000;border-radius:4px;}
+  #terminal::-webkit-scrollbar-track{background:#0a0000;}
+  .line{white-space:pre-wrap;word-break:break-word;}
+  .banner{color:#ff2222;font-weight:bold;}
+  .output-success{color:#ff4d4d;}
+  .output-warn{color:#ffaa00;}
+  .output-info{color:#ff8888;}
+  .output-dim{color:#aa3333;}
+  .row{display:flex;}
+  .prompt-label{color:#ff5555;white-space:nowrap;margin-right:6px;}
+  .typed-text{color:#ff3333;white-space:pre;}
+  .cursor{
+    display:inline-block;width:8px;height:16px;background:#ff3333;
+    margin-left:1px;animation:blink 1s step-end infinite;vertical-align:text-bottom;
+  }
+  @keyframes blink{0%,50%{opacity:1;}50.01%,100%{opacity:0;}}
+  #terminal::before{
+    content:"";position:fixed;top:0;left:0;right:0;bottom:0;
+    background:repeating-linear-gradient(0deg,rgba(255,0,0,0.02),rgba(255,0,0,0.02) 1px,transparent 1px,transparent 2px);
+    pointer-events:none;z-index:10;
+  }
+  #hiddenInput{position:absolute;top:-100px;opacity:0;}
+</style>
+</head>
+<body>
+
+<div id="terminal" tabindex="0">
+  <div id="output"></div>
+  <div class="row" id="activeRow">
+    <span class="prompt-label" id="promptLabel">- ?</span>
+    <span class="typed-text" id="typedText"></span>
+    <span class="cursor"></span>
+  </div>
+</div>
+
+<input type="text" id="hiddenInput" autocomplete="off" autofocus>
+
+<script>
+const terminal = document.getElementById('terminal');
+const output = document.getElementById('output');
+const promptLabel = document.getElementById('promptLabel');
+const typedText = document.getElementById('typedText');
+const hiddenInput = document.getElementById('hiddenInput');
+const activeRow = document.getElementById('activeRow');
+
+let busy = false;
+let rootHandle = null;      // folder asli yang dipilih user (storage root)
+let pathStack = [];         // [{name, handle}, ...] posisi sekarang, relatif dari rootHandle
+let homeStack = null;       // posisi "home" (CloudEx / custom folder)
+let homeName = null;
+
+function currentHandle() {
+  return pathStack.length ? pathStack[pathStack.length - 1].handle : rootHandle;
+}
+function displayPrompt() {
+  if (!rootHandle) { promptLabel.textContent = "- ?"; return; }
+  if (pathStack.length === 0) { promptLabel.textContent = "/storage/emulated/0"; return; }
+  promptLabel.textContent = "/" + pathStack.map(p => p.name).join("/") + "/...";
+}
+function printLine(text, cls = "") {
+  const div = document.createElement('div');
+  div.className = "line " + cls;
+  div.textContent = text;
+  output.appendChild(div);
+  terminal.scrollTop = terminal.scrollHeight;
+}
+function delay(ms){ return new Promise(r => setTimeout(r, ms)); }
+function setBusy(state){ busy = state; activeRow.style.display = state ? "none" : "flex"; }
+
+// ================= REAL: STORAGE ACCESS =================
+async function realSetupStorage() {
+  setBusy(true);
+  printLine("Meminta izin akses folder ke sistem...", "output-info");
+  if (!window.showDirectoryPicker) {
+    printLine("✘ Browser lo gak support File System Access API. Pakai Chrome/Edge terbaru.", "output-warn");
+    setBusy(false); hiddenInput.focus(); return;
+  }
+  try {
+    const handle = await window.showDirectoryPicker();
+    const perm = await handle.requestPermission({ mode: "readwrite" });
+    if (perm !== "granted") {
+      printLine("✘ Izin ditolak oleh user.", "output-warn");
+      setBusy(false); hiddenInput.focus(); return;
+    }
+    rootHandle = handle;
+    pathStack = [];
+    homeStack = null;
+    homeName = null;
+    printLine(`✔ Storage permission granted.`, "output-success");
+    printLine(`✔ Root folder terpasang: "${handle.name}" (dianggap sebagai /storage/emulated/0)`, "output-success");
+    printLine(`Jalankan "new-terminal-folder" atau "custom-terminal-folder <nama>" untuk bikin home folder.`, "output-info");
+  } catch (err) {
+    printLine("✘ Dibatalkan atau gagal: " + err.message, "output-warn");
+  }
+  setBusy(false);
+  hiddenInput.focus();
+}
+
+// ================= REAL: NEW / CUSTOM TERMINAL FOLDER =================
+async function realNewTerminalFolder(customName) {
+  if (!rootHandle) { printLine("storage belum di-setup. Jalankan cloudex-setup-storage dulu.", "output-warn"); return; }
+  const name = (customName && customName.trim()) ? customName.trim() : "CloudEx";
+  try {
+    const handle = await rootHandle.getDirectoryHandle(name, { create: true });
+    homeStack = [{ name, handle }];
+    homeName = name;
+    pathStack = [...homeStack];
+    printLine(`✔ Folder home "${name}" siap di /storage/emulated/0/${name}`, "output-success");
+    printLine(`Sekarang "cd home" akan selalu balik ke sini.`, "output-info");
+    displayPrompt();
+  } catch (err) {
+    printLine(`Gagal membuat folder "${name}": ${err.message}`, "output-warn");
+  }
+}
+
+// ================= REAL: CD (termasuk cd home) =================
+async function realCd(rawPath) {
+  if (!rootHandle) {
+    printLine("cd: storage belum di-setup. Jalankan cloudex-setup-storage dulu.", "output-warn");
+    return;
+  }
+  let path = rawPath.trim();
+
+  if (path.toLowerCase() === "home") {
+    if (!homeStack) {
+      printLine("cd: home folder belum diset. Jalankan new-terminal-folder atau custom-terminal-folder <nama> dulu.", "output-warn");
+      return;
+    }
+    pathStack = [...homeStack];
+    displayPrompt();
+    return;
+  }
+
+  if (path === "..") {
+    if (pathStack.length === 0) { printLine("Sudah di root direktori.", "output-warn"); return; }
+    pathStack.pop();
+    displayPrompt();
+    return;
+  }
+
+  let startHandle, startStack;
+  if (path.startsWith("/storage/emulated/0")) {
+    path = path.replace(/^\/storage\/emulated\/0\/?/, "");
+    startHandle = rootHandle; startStack = [];
+  } else if (path.startsWith("/")) {
+    path = path.replace(/^\/+/, "");
+    startHandle = rootHandle; startStack = [];
+  } else {
+    startHandle = currentHandle(); startStack = [...pathStack];
+  }
+
+  if (path === "") { pathStack = startStack; displayPrompt(); return; }
+
+  const segments = path.split("/").filter(Boolean);
+  let cursor = startHandle;
+  let newStack = [...startStack];
+  let traversed = [];
+
+  for (const seg of segments) {
+    traversed.push(seg);
+    try {
+      cursor = await cursor.getDirectoryHandle(seg, { create: false });
+      newStack.push({ name: seg, handle: cursor });
+    } catch (err) {
+      printLine(`cd: /storage/emulated/0/${traversed.join("/")}: No such file or directory`, "output-warn");
+      return;
+    }
+  }
+  pathStack = newStack;
+  displayPrompt();
+}
+
+// ================= REAL: LS / MKDIR / TOUCH =================
+async function realLs() {
+  if (!rootHandle) { printLine("ls: storage belum di-setup.", "output-warn"); return; }
+  let entries = [];
+  for await (const [name, handle] of currentHandle().entries()) {
+    entries.push(handle.kind === "directory" ? name + "/" : name);
+  }
+  printLine(entries.length ? entries.join("  ") : "(folder kosong)", entries.length ? "output-success" : "output-info");
+}
+async function realMkdir(name) {
+  if (!rootHandle) { printLine("mkdir: storage belum di-setup.", "output-warn"); return; }
+  try {
+    await currentHandle().getDirectoryHandle(name, { create: true });
+    printLine(`✔ Folder "${name}" berhasil dibuat.`, "output-success");
+  } catch (err) { printLine(`mkdir: gagal membuat "${name}": ${err.message}`, "output-warn"); }
+}
+async function realTouch(name) {
+  if (!rootHandle) { printLine("touch: storage belum di-setup.", "output-warn"); return; }
+  try {
+    await currentHandle().getFileHandle(name, { create: true });
+    printLine(`✔ File "${name}" berhasil dibuat.`, "output-success");
+  } catch (err) { printLine(`touch: gagal membuat "${name}": ${err.message}`, "output-warn"); }
+}
+
+// ================= REAL: NODE =================
+async function realNodeRun(filename) {
+  if (!rootHandle) { printLine("node: storage belum di-setup.", "output-warn"); return; }
+  printLine(`node ${filename}`, "output-dim");
+  try {
+    const fh = await currentHandle().getFileHandle(filename, { create: false });
+    const file = await fh.getFile();
+    const code = await file.text();
+    const logs = [];
+    const origLog = console.log, origErr = console.error;
+    console.log = (...a) => logs.push(a.map(x => typeof x === "object" ? JSON.stringify(x) : String(x)).join(" "));
+    console.error = (...a) => logs.push("Error: " + a.map(String).join(" "));
+    try {
+      new Function(code)();
+      logs.length ? logs.forEach(l => printLine(l, "output-success")) : printLine(`✔ ${filename} dijalankan (tidak ada output).`, "output-success");
+    } catch (runErr) {
+      printLine(`${filename}: ${runErr.message}`, "output-warn");
+    } finally {
+      console.log = origLog; console.error = origErr;
+    }
+    printLine("Catatan: JavaScript murni di browser, require()/npm module tidak tersedia.", "output-info");
+  } catch (err) {
+    printLine(`node: ${filename}: No such file or directory`, "output-warn");
+  }
+}
+
+// ================= SIMULASI: NPM INSTALL =================
+async function simulateNpmInstall(pkgName) {
+  printLine(`npm install ${pkgName}`, "output-dim");
+  await delay(300);
+  printLine("Resolving dependencies...", "output-info");
+  await delay(400);
+  if (pkgName.includes("discord.js")) {
+    printLine("Downloading discord.js@14.14.1...", "output-info");
+    await delay(400);
+    printLine("added 47 packages in 3.8s", "output-success");
+    printLine("✔ discord.js@14.14.1 installed successfully.", "output-success");
+  } else if (pkgName.includes("node.js") || pkgName.includes("nodejs")) {
+    printLine("⚠ node.js bukan package npm, melainkan runtime environment.", "output-warn");
+    await delay(300);
+    printLine("✔ Node.js installed successfully. (v20.11.0)", "output-success");
+  } else {
+    printLine(`Downloading ${pkgName}@latest...`, "output-info");
+    await delay(400);
+    printLine(`✔ ${pkgName} installed successfully.`, "output-success");
+  }
+  printLine("(instalasi npm disimulasikan)", "output-info");
+}
+
+// ================= SIMULASI: PKG UPDATE / UPGRADE (real -y & && support) =================
+async function simulatePkgUpdate(silent) {
+  printLine("pkg update" + (silent ? " -y" : ""), "output-dim");
+  await delay(300);
+  printLine("Hit:1 https://packages.termux.dev stable InRelease", "output-info");
+  await delay(250);
+  printLine("Reading package lists... Done", "output-info");
+  await delay(250);
+  printLine("Building dependency tree... Done", "output-info");
+  if (!silent) { await delay(200); printLine("Do you want to continue? [Y/n] y", "output-info"); }
+  await delay(250);
+  printLine("✔ All packages are up to date.", "output-success");
+}
+async function simulatePkgUpgrade(silent) {
+  printLine("pkg upgrade" + (silent ? " -y" : ""), "output-dim");
+  await delay(300);
+  printLine("Calculating upgrade...", "output-info");
+  await delay(300);
+  const pkgs = ["nodejs 20.10.0→20.11.0", "git 2.43.0→2.44.0", "python 3.11.5→3.11.6"];
+  printLine("The following packages will be upgraded:\n  " + pkgs.join("\n  "), "output-info");
+  if (!silent) { await delay(200); printLine("Do you want to continue? [Y/n] y", "output-info"); }
+  await delay(400);
+  printLine(`Fetching ${pkgs.length} packages...`, "output-info");
+  await delay(400);
+  printLine("✔ Upgrade completed successfully.", "output-success");
+}
+
+// ================= STATIC COMMANDS =================
+const commands = {
+  "help": () => "Command real: cloudex-setup-storage, new-terminal-folder, custom-terminal-folder <nama>, cd <path>, cd home, ls, mkdir <nama>, touch <nama>, node <file>.js\n" +
+    "Command simulasi: npm install <pkg>, pkg update -y, pkg upgrade -y (bisa digabung &&), git status, dll.",
+  "clear": () => { output.innerHTML = ""; return null; },
+  "cls": () => { output.innerHTML = ""; return null; },
+  "npm run build": () => "Building project...\n✔ Build completed in 3.2s.",
+  "npm run start": () => "Starting server...\n✔ Server running on port 3000.",
+  "npm audit": () => "Scanning dependencies...\n✔ 0 vulnerabilities found.",
+  "npm list": () => "Installed packages:\n- discord.js@14.14.1\n- express@4.18.2",
+  "git status": () => "On branch main\nnothing to commit, working tree clean",
+  "git pull": () => "Already up to date.",
+  "git push": () => "Enumerating objects... done.\n✔ Pushed to origin/main.",
+  "git log": () => "commit a1b2c3d\nAuthor: OverletCoder\n\n    Update code",
+  "node -v": () => "v20.11.0",
+  "npm -v": () => "10.2.4",
+  "whoami": () => "cloudex-user",
+  "date": () => new Date().toString(),
+  "about": () => "CloudEx Terminal — hybrid: command real (file system asli) + command simulasi.",
+  "exit": () => "Menutup sesi CloudEx Terminal...",
+};
+
+// ================= EXECUTE SATU COMMAND =================
+async function executeSingle(rawValue) {
+  const value = rawValue.trim();
+  if (value === "") return;
+  const lower = value.toLowerCase();
+
+  if (lower === "cloudex-setup-storage") { await realSetupStorage(); return; }
+  if (lower === "new-terminal-folder") { await realNewTerminalFolder(); return; }
+  const customFolderMatch = value.match(/^custom-terminal-folder\s+(.+)$/i);
+  if (customFolderMatch) { await realNewTerminalFolder(customFolderMatch[1]); return; }
+
+  if (lower === "ls") { await realLs(); return; }
+  if (lower.startsWith("cd ")) { await realCd(value.slice(3)); return; }
+
+  const mkdirMatch = value.match(/^mkdir\s+(.+)$/i);
+  if (mkdirMatch) { await realMkdir(mkdirMatch[1].trim()); return; }
+
+  const touchMatch = value.match(/^touch\s+(.+)$/i);
+  if (touchMatch) { await realTouch(touchMatch[1].trim()); return; }
+
+  const nodeMatch = value.match(/^node\s+(.+)$/i);
+  if (nodeMatch) { await realNodeRun(nodeMatch[1].trim()); return; }
+
+  const npmInstallMatch = value.match(/^npm\s+install\s+(.+)$/i);
+  if (npmInstallMatch) { await simulateNpmInstall(npmInstallMatch[1].trim().toLowerCase()); return; }
+
+  if (/^pkg\s+update(\s+-y)?$/i.test(value)) { await simulatePkgUpdate(/-y/i.test(value)); return; }
+  if (/^pkg\s+upgrade(\s+-y)?$/i.test(value)) { await simulatePkgUpgrade(/-y/i.test(value)); return; }
+
+  const cmdFn = commands[lower];
+  if (cmdFn) {
+    const result = cmdFn();
+    if (result) printLine(result, "output-success");
+    return;
+  }
+
+  printLine(`Command not found: ${value}. Ketik "help" untuk daftar command.`, "output-warn");
+}
+
+// ================= RUN COMMAND (support &&) =================
+async function runCommand(fullValue) {
+  printLine(promptLabel.textContent + " " + fullValue);
+  setBusy(true);
+  const parts = fullValue.split("&&").map(p => p.trim()).filter(Boolean);
+  for (const part of parts) {
+    if (parts.length > 1) printLine("> " + part, "output-dim");
+    await executeSingle(part);
+    await delay(150);
+  }
+  setBusy(false);
+  hiddenInput.focus();
+}
+
+hiddenInput.addEventListener('input', () => { typedText.textContent = hiddenInput.value; });
+hiddenInput.addEventListener('keydown', async (e) => {
+  if (busy) { e.preventDefault(); return; }
+  if (e.key === 'Enter') {
+    const value = hiddenInput.value.trim();
+    hiddenInput.value = ""; typedText.textContent = "";
+    if (value !== "") await runCommand(value);
+  }
+});
+terminal.addEventListener('click', () => { if (!busy) hiddenInput.focus(); });
+window.addEventListener('load', () => hiddenInput.focus());
+
+// Boot sequence
+const bootLines = [
+  "CloudEx OS Bootloader v3.2.1",
+  "Initializing kernel modules... OK",
+  "Loading CloudEx shell environment... OK",
+  ">_ CloudEx Terminal v1.0.0 — Hybrid Real/Sim Mode",
+  'Ketik "help" untuk lihat daftar command.',
+  'Jalankan "cloudex-setup-storage" lalu "new-terminal-folder" untuk mulai.',
+  ""
+];
+let i = 0;
+function bootType() {
+  if (i < bootLines.length) {
+    printLine(bootLines[i], i === 3 ? "banner" : "output-info");
+    i++; setTimeout(bootType, 180);
+  } else { hiddenInput.focus(); }
+}
+bootType();
+</script>
+</body>
+</html>
